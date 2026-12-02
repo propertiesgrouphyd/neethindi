@@ -17,6 +17,7 @@ import {
   validateMcqs
 } from "./validate-day.js";
 
+
 const ROOT = process.cwd();
 
 const SYLLABUS_FILE =
@@ -28,15 +29,24 @@ const CONFIG_FILE =
 const DATA_DIR =
   path.join(ROOT, "public", "data");
 
+const PROGRESS_DIR =
+  path.join(ROOT, "generator-progress");
+
+const PROGRESS_VERSION = 2;
+
+const MIN_MCQS_PER_TOPIC = 5;
+const MAX_MCQS_PER_TOPIC = 10;
+
+const DAILY_QUOTA_ERROR =
+  "GROQ_DAILY_QUOTA_EXHAUSTED";
+
+
+/* ============================================================
+   GENERAL HELPERS
+============================================================ */
 
 function fail(message) {
-  console.error("");
-  console.error("==============================================");
-  console.error(" VIDHWAAN NEET — GENERATION FAILED");
-  console.error("==============================================");
-  console.error(message);
-  console.error("==============================================");
-  process.exit(1);
+  throw new Error(message);
 }
 
 
@@ -50,6 +60,28 @@ function readJson(file) {
       `Invalid JSON:\n${file}\n${error.message}`
     );
   }
+}
+
+
+function writeJsonAtomic(file, data) {
+  fs.mkdirSync(
+    path.dirname(file),
+    { recursive: true }
+  );
+
+  const temporaryFile =
+    `${file}.tmp`;
+
+  fs.writeFileSync(
+    temporaryFile,
+    JSON.stringify(data, null, 2) + "\n",
+    "utf8"
+  );
+
+  fs.renameSync(
+    temporaryFile,
+    file
+  );
 }
 
 
@@ -68,26 +100,10 @@ function getDays(root) {
 }
 
 
-/*
- * ------------------------------------------------------
- * AUTHORITATIVE TOPIC EXTRACTION
- * ------------------------------------------------------
- *
- * Only day.topics are lesson section topics.
- *
- * day.chapter     = context/title
- * day.topics      = authoritative section topics
- * day.subtopics   = supporting requirements
- * day.neetFocus   = exam priorities
- *
- * NEVER add chapter or subtopics to this list.
- *
- * IMPORTANT:
- * Repeated syllabus topics are allowed.
- * The syllabus itself is never modified.
- * Duplicate topic names are deduplicated internally
- * for lesson and MCQ generation.
- */
+/* ============================================================
+   AUTHORITATIVE TOPIC EXTRACTION
+============================================================ */
+
 function getTopics(day) {
   if (!Array.isArray(day?.topics)) {
     fail(
@@ -103,9 +119,8 @@ function getTopics(day) {
 
     if (typeof item === "string") {
       topic = item.trim();
-    }
 
-    else if (
+    } else if (
       item &&
       typeof item === "object"
     ) {
@@ -119,18 +134,19 @@ function getTopics(day) {
 
     if (!topic) {
       fail(
-        `Day ${day.day} contains an invalid or empty topic in the topics array.`
+        `Day ${day.day} contains an invalid or empty topic.`
       );
     }
 
     /*
      * Skip duplicate topics internally.
-     *
-     * Do not change syllabus.json.
-     * Do not rename English topics.
-     * Generate the repeated topic only once.
+     * Never modify syllabus.json.
      */
-    if (seenTopics.has(topic)) {
+
+    const normalized =
+      normalizeTopic(topic);
+
+    if (seenTopics.has(normalized)) {
       console.warn(
         `Duplicate syllabus topic skipped internally: "${topic}"`
       );
@@ -138,7 +154,7 @@ function getTopics(day) {
       continue;
     }
 
-    seenTopics.add(topic);
+    seenTopics.add(normalized);
     topics.push(topic);
   }
 
@@ -152,188 +168,25 @@ function getTopics(day) {
 }
 
 
-/*
- * ------------------------------------------------------
- * NORMALIZE AI-GENERATED LESSON
- * ------------------------------------------------------
- */
-function normalizeGeneratedLesson(
-  lesson,
-  syllabusDay
-) {
-  if (
-    !lesson ||
-    typeof lesson !== "object" ||
-    Array.isArray(lesson)
-  ) {
-    throw new Error(
-      "Groq returned an invalid lesson object."
-    );
-  }
-
-  /*
-   * Normalize learningOutcome.
-   */
-
-  if (
-    typeof lesson.learningOutcome === "string"
-  ) {
-    const value =
-      lesson.learningOutcome.trim();
-
-    lesson.learningOutcome =
-      value ? [value] : [];
-  }
-
-  else if (
-    lesson.learningOutcome &&
-    typeof lesson.learningOutcome === "object" &&
-    !Array.isArray(lesson.learningOutcome)
-  ) {
-    const candidate =
-      lesson.learningOutcome.items ||
-      lesson.learningOutcome.outcomes ||
-      lesson.learningOutcome.points ||
-      lesson.learningOutcome.text ||
-      lesson.learningOutcome.content;
-
-    if (Array.isArray(candidate)) {
-      lesson.learningOutcome =
-        candidate
-          .map(item => String(item).trim())
-          .filter(Boolean);
-    }
-
-    else if (candidate) {
-      lesson.learningOutcome = [
-        String(candidate).trim()
-      ];
-    }
-
-    else {
-      lesson.learningOutcome = [];
-    }
-  }
-
-  if (
-    !Array.isArray(
-      lesson.learningOutcome
-    )
-  ) {
-    lesson.learningOutcome = [];
-  }
-
-  /*
-   * Hindi fallback learningOutcome.
-   */
-  if (
-    lesson.learningOutcome.length === 0
-  ) {
-    lesson.learningOutcome = [
-      "इस पाठ में दिए गए NEET के महत्वपूर्ण सिद्धांतों, तथ्यों और अनुप्रयोगों को समझना।"
-    ];
-  }
-
-  lesson.learningOutcome =
-    lesson.learningOutcome
-      .map(item => String(item).trim())
-      .filter(Boolean);
-
-  /*
-   * Normalize MCQ answer index.
-   *
-   * 0 = A
-   * 1 = B
-   * 2 = C
-   * 3 = D
-   */
-  if (Array.isArray(lesson.mcqs)) {
-    lesson.mcqs =
-      lesson.mcqs.map(mcq => {
-        if (
-          !mcq ||
-          typeof mcq !== "object"
-        ) {
-          return mcq;
-        }
-
-        if (
-          !Number.isInteger(mcq.answer)
-        ) {
-          const raw =
-            mcq.correctAnswer ??
-            mcq.correct_answer ??
-            mcq.correctOption ??
-            mcq.correct_option;
-
-          if (typeof raw === "string") {
-            const value =
-              raw.trim().toUpperCase();
-
-            if (/^[ABCD]$/.test(value)) {
-              mcq.answer =
-                value.charCodeAt(0) - 65;
-            }
-
-            else if (/^\d+$/.test(value)) {
-              const number =
-                Number(value);
-
-              if (
-                number >= 0 &&
-                number <= 3
-              ) {
-                mcq.answer = number;
-              }
-
-              else if (
-                number >= 1 &&
-                number <= 4
-              ) {
-                mcq.answer =
-                  number - 1;
-              }
-            }
-          }
-        }
-
-        return mcq;
-      });
-  }
-
-  return lesson;
+function normalizeTopic(value) {
+  return String(value ?? "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
 }
 
 
-function findLastGeneratedDay() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, {
-      recursive: true
-    });
-
-    return 0;
-  }
-
-  let highest = 0;
-
-  for (
-    const file of fs.readdirSync(DATA_DIR)
-  ) {
-    const match =
-      file.match(/^day-(\d{3})\.json$/);
-
-    if (!match) continue;
-
-    highest =
-      Math.max(
-        highest,
-        Number(match[1])
-      );
-  }
-
-  return highest;
+function topicMatches(generated, expected) {
+  return (
+    normalizeTopic(generated) ===
+    normalizeTopic(expected)
+  );
 }
 
+
+/* ============================================================
+   COURSE DATE
+============================================================ */
 
 function calculateCourseDate(
   startDate,
@@ -354,19 +207,16 @@ function calculateCourseDate(
     );
   }
 
-  const date =
-    new Date(
-      Date.UTC(
-        year,
-        month - 1,
-        day
-      )
-    );
+  const date = new Date(
+    Date.UTC(
+      year,
+      month - 1,
+      day
+    )
+  );
 
   date.setUTCDate(
-    date.getUTCDate() +
-    dayNumber -
-    1
+    date.getUTCDate() + dayNumber - 1
   );
 
   return date
@@ -379,39 +229,726 @@ function createPublishAt(
   courseDate,
   publishTime
 ) {
-  return (
-    `${courseDate}T${publishTime}:00+05:30`
+  return `${courseDate}T${publishTime}:00+05:30`;
+}
+
+
+/* ============================================================
+   GENERATED CONTENT NORMALIZATION
+============================================================ */
+
+function normalizeGeneratedLesson(
+  lesson,
+  syllabusDay
+) {
+  if (
+    !lesson ||
+    typeof lesson !== "object" ||
+    Array.isArray(lesson)
+  ) {
+    throw new Error(
+      "Groq returned an invalid lesson object."
+    );
+  }
+
+  if (
+    typeof lesson.learningOutcome === "string"
+  ) {
+    const value =
+      lesson.learningOutcome.trim();
+
+    lesson.learningOutcome =
+      value ? [value] : [];
+
+  } else if (
+    lesson.learningOutcome &&
+    typeof lesson.learningOutcome === "object" &&
+    !Array.isArray(lesson.learningOutcome)
+  ) {
+    const candidate =
+      lesson.learningOutcome.items ||
+      lesson.learningOutcome.outcomes ||
+      lesson.learningOutcome.points ||
+      lesson.learningOutcome.text ||
+      lesson.learningOutcome.content;
+
+    if (Array.isArray(candidate)) {
+      lesson.learningOutcome =
+        candidate
+          .map(item => String(item).trim())
+          .filter(Boolean);
+
+    } else if (candidate) {
+      lesson.learningOutcome = [
+        String(candidate).trim()
+      ];
+
+    } else {
+      lesson.learningOutcome = [];
+    }
+  }
+
+  if (!Array.isArray(lesson.learningOutcome)) {
+    lesson.learningOutcome = [];
+  }
+
+  /*
+   * Hindi fallback learning outcome.
+   */
+
+  if (lesson.learningOutcome.length === 0) {
+    lesson.learningOutcome = [
+      "इस पाठ में दिए गए NEET के महत्वपूर्ण सिद्धांतों, तथ्यों और अनुप्रयोगों को समझना।"
+    ];
+  }
+
+  lesson.learningOutcome =
+    lesson.learningOutcome
+      .map(item => String(item).trim())
+      .filter(Boolean);
+
+  return lesson;
+}
+
+
+/* ============================================================
+   GENERATED DAY DISCOVERY
+============================================================ */
+
+function findLastGeneratedDay() {
+  fs.mkdirSync(
+    DATA_DIR,
+    { recursive: true }
+  );
+
+  let highest = 0;
+
+  for (const file of fs.readdirSync(DATA_DIR)) {
+    const match =
+      file.match(/^day-(\d{3})\.json$/);
+
+    if (!match) continue;
+
+    highest = Math.max(
+      highest,
+      Number(match[1])
+    );
+  }
+
+  return highest;
+}
+
+
+/* ============================================================
+   PROGRESS FILE
+============================================================ */
+
+function getProgressFile(dayNumber) {
+  return path.join(
+    PROGRESS_DIR,
+    `day-${String(dayNumber).padStart(3, "0")}.progress.json`
   );
 }
 
 
-/*
- * ------------------------------------------------------
- * NORMALIZE TOPIC
- * ------------------------------------------------------
- */
-function normalizeTopic(value) {
-  return String(value ?? "")
-    .trim()
-    .replace(/\s+/g, " ")
-    .toLowerCase();
+function createInitialProgress(
+  dayNumber,
+  courseDate,
+  publishAt,
+  topics
+) {
+  return {
+    version: PROGRESS_VERSION,
+
+    day: dayNumber,
+
+    courseDate,
+
+    publishAt,
+
+    topics,
+
+    lesson: {
+      title: "",
+      introduction: "",
+      sectionsByTopic: {},
+      learningOutcome: [],
+      nextSectionIndex: 0
+    },
+
+    completedTopics: [],
+
+    mcqsByTopic: {},
+
+    nextTopicIndex: 0,
+
+    updatedAt: new Date().toISOString()
+  };
 }
 
 
-/*
- * ------------------------------------------------------
- * REMOVE DUPLICATE MCQs
- * ------------------------------------------------------
- *
- * Duplicate questions are checked within the SAME topic.
- */
+function saveProgress(
+  progressFile,
+  progress
+) {
+  progress.updatedAt =
+    new Date().toISOString();
+
+  writeJsonAtomic(
+    progressFile,
+    progress
+  );
+
+  console.log("");
+
+  console.log(
+    `Progress saved: ${path.relative(ROOT, progressFile)}`
+  );
+
+  console.log(
+    `Completed lesson sections: ${Object.keys(progress.lesson.sectionsByTopic).length}/${progress.topics.length}`
+  );
+
+  console.log(
+    `Completed MCQ topics: ${progress.completedTopics.length}/${progress.topics.length}`
+  );
+
+  console.log(
+    `Next lesson topic index: ${progress.lesson.nextSectionIndex}`
+  );
+
+  console.log(
+    `Next MCQ topic index: ${progress.nextTopicIndex}`
+  );
+}
+
+
+function loadProgress(
+  progressFile,
+  dayNumber,
+  courseDate,
+  publishAt,
+  topics
+) {
+  if (!fs.existsSync(progressFile)) {
+    console.log(
+      "No previous progress found. Starting a new generation."
+    );
+
+    const progress = createInitialProgress(
+      dayNumber,
+      courseDate,
+      publishAt,
+      topics
+    );
+
+    // Save checkpoint before the first API request.
+    saveProgress(
+      progressFile,
+      progress
+    );
+
+    return progress;
+  }
+
+  const progress = readJson(progressFile);
+
+  if (
+    progress.version !== PROGRESS_VERSION ||
+    Number(progress.day) !== dayNumber ||
+    progress.courseDate !== courseDate ||
+    progress.publishAt !== publishAt
+  ) {
+    fail(
+      "Saved progress does not match the current generation version or course day. Refusing to resume."
+    );
+  }
+
+  if (
+    JSON.stringify(progress.topics) !==
+    JSON.stringify(topics)
+  ) {
+    fail(
+      "Syllabus topics differ from saved progress. Refusing to mix different syllabus versions."
+    );
+  }
+
+  if (
+    !progress.lesson ||
+    typeof progress.lesson !== "object" ||
+    !progress.lesson.sectionsByTopic ||
+    typeof progress.lesson.sectionsByTopic !== "object" ||
+    !Array.isArray(progress.lesson.learningOutcome) ||
+    !Array.isArray(progress.completedTopics) ||
+    !progress.mcqsByTopic ||
+    typeof progress.mcqsByTopic !== "object"
+  ) {
+    fail(
+      "Saved progress file is invalid or incomplete."
+    );
+  }
+
+  console.log("");
+  console.log(
+    "Previous generation progress restored."
+  );
+
+  console.log(
+    `Saved lesson sections: ${Object.keys(progress.lesson.sectionsByTopic).length}/${topics.length}`
+  );
+
+  console.log(
+    `Saved MCQ topics: ${progress.completedTopics.length}/${topics.length}`
+  );
+
+  return progress;
+}
+
+
+/* ============================================================
+   LESSON VALIDATION
+============================================================ */
+
+function validateSingleSection(
+  lesson,
+  expectedTopic
+) {
+  if (
+    !lesson ||
+    typeof lesson !== "object" ||
+    Array.isArray(lesson)
+  ) {
+    throw new Error(
+      "Generated topic lesson is not an object."
+    );
+  }
+
+  if (!lesson.title?.trim()) {
+    throw new Error(
+      "Missing lesson title."
+    );
+  }
+
+  if (!lesson.introduction?.trim()) {
+    throw new Error(
+      "Missing lesson introduction."
+    );
+  }
+
+  if (
+    !Array.isArray(lesson.sections) ||
+    lesson.sections.length !== 1
+  ) {
+    throw new Error(
+      `Expected exactly one section for "${expectedTopic}".`
+    );
+  }
+
+  if (!Array.isArray(lesson.learningOutcome)) {
+    throw new Error(
+      "learningOutcome must be an array."
+    );
+  }
+
+  const section = lesson.sections[0];
+
+  if (!topicMatches(section.topic, expectedTopic)) {
+    throw new Error(
+      `Topic mismatch. Expected "${expectedTopic}", received "${section.topic}".`
+    );
+  }
+
+  validateDayContent(
+    lesson,
+    undefined,
+    [expectedTopic]
+  );
+
+  return true;
+}
+
+
+function validateCompleteLesson(
+  lesson,
+  topics
+) {
+  validateDayContent(
+    lesson,
+    undefined,
+    topics
+  );
+
+  if (!Array.isArray(lesson.sections)) {
+    throw new Error(
+      "Lesson sections must be an array."
+    );
+  }
+
+  if (lesson.sections.length !== topics.length) {
+    throw new Error(
+      `Lesson section count ${lesson.sections.length} does not equal syllabus topic count ${topics.length}.`
+    );
+  }
+
+  for (let i = 0; i < topics.length; i++) {
+    const generatedTopic =
+      lesson.sections[i]?.topic;
+
+    const expectedTopic = topics[i];
+
+    if (
+      !topicMatches(
+        generatedTopic,
+        expectedTopic
+      )
+    ) {
+      throw new Error(
+        `Section ${i + 1} topic mismatch. Expected "${expectedTopic}" but received "${generatedTopic}".`
+      );
+    }
+  }
+
+  return true;
+}
+
+
+/* ============================================================
+   TOPIC-SPECIFIC SYLLABUS
+============================================================ */
+
+function createTopicDay(
+  day,
+  originalTopic,
+  topicName
+) {
+  const topicDay = {
+    ...day
+  };
+
+  topicDay.topics = [
+    originalTopic
+  ];
+
+  console.log(
+    `Preparing isolated syllabus topic: ${topicName}`
+  );
+
+  return topicDay;
+}
+
+
+/* ============================================================
+   GENERATE ONE LESSON SECTION AT A TIME
+============================================================ */
+
+async function generateSingleTopicSection(
+  topicDay,
+  topic
+) {
+  let attempt = 0;
+
+  while (true) {
+    attempt++;
+
+    console.log("");
+    console.log(
+      `Lesson topic attempt ${attempt}: ${topic}`
+    );
+
+    try {
+      const result = await generateLesson(
+        buildLessonPrompt(topicDay)
+      );
+
+      const lesson = normalizeGeneratedLesson(
+        result,
+        topicDay
+      );
+
+      validateSingleSection(
+        lesson,
+        topic
+      );
+
+      return lesson;
+
+    } catch (error) {
+      if (error?.code === DAILY_QUOTA_ERROR) {
+        throw error;
+      }
+
+      console.warn("");
+      console.warn(
+        `Lesson topic generation failed: ${error.message}`
+      );
+
+      console.warn(
+        `Retrying only this topic: ${topic}`
+      );
+    }
+  }
+}
+
+
+async function generateCompleteLesson(
+  day,
+  topics,
+  progress,
+  progressFile
+) {
+  const originalTopics = day.topics;
+
+  const completedSections =
+    progress.lesson.sectionsByTopic;
+
+  let nextIndex = 0;
+
+  // Restore and verify saved sections.
+  for (
+    let i = 0;
+    i < topics.length;
+    i++
+  ) {
+    const topic = topics[i];
+
+    const savedSection =
+      completedSections[topic];
+
+    if (!savedSection) {
+      break;
+    }
+
+    validateSingleSection(
+      {
+        title: progress.lesson.title,
+        introduction: progress.lesson.introduction,
+        learningOutcome: progress.lesson.learningOutcome,
+        sections: [savedSection]
+      },
+      topic
+    );
+
+    nextIndex++;
+  }
+
+  // Do not allow out-of-order checkpoints.
+  for (
+    let i = nextIndex + 1;
+    i < topics.length;
+    i++
+  ) {
+    if (completedSections[topics[i]]) {
+      fail(
+        `Lesson checkpoint order is invalid. "${topics[i]}" is saved before an earlier unfinished topic.`
+      );
+    }
+  }
+
+  progress.lesson.nextSectionIndex =
+    nextIndex;
+
+  saveProgress(
+    progressFile,
+    progress
+  );
+
+  console.log("");
+  console.log(
+    `Resuming lesson at topic ${nextIndex + 1}/${topics.length}.`
+  );
+
+  for (
+    let i = nextIndex;
+    i < topics.length;
+    i++
+  ) {
+    const topic = topics[i];
+
+    const originalTopic =
+      originalTopics.find(item => {
+        const name =
+          typeof item === "string"
+            ? item.trim()
+            : String(
+                item?.topic ??
+                item?.title ??
+                item?.name ??
+                ""
+              ).trim();
+
+        return topicMatches(name, topic);
+      });
+
+    console.log("");
+    console.log(
+      "============================================================"
+    );
+
+    console.log(
+      `LESSON TOPIC ${i + 1}/${topics.length}: ${topic}`
+    );
+
+    console.log(
+      "============================================================"
+    );
+
+    const topicDay = createTopicDay(
+      day,
+      originalTopic,
+      topic
+    );
+
+    const generated =
+      await generateSingleTopicSection(
+        topicDay,
+        topic
+      );
+
+    const section =
+      generated.sections[0];
+
+    if (i === 0) {
+      progress.lesson.title =
+        generated.title;
+
+      progress.lesson.introduction =
+        generated.introduction;
+    }
+
+    for (
+      const outcome of generated.learningOutcome
+    ) {
+      if (
+        !progress.lesson.learningOutcome.includes(outcome)
+      ) {
+        progress.lesson.learningOutcome.push(outcome);
+      }
+    }
+
+    progress.lesson.sectionsByTopic[topic] =
+      section;
+
+    progress.lesson.nextSectionIndex =
+      i + 1;
+
+    // Save immediately after each completed section.
+    saveProgress(
+      progressFile,
+      progress
+    );
+
+    console.log(
+      `Lesson section saved successfully: ${topic}`
+    );
+  }
+
+  const sections = topics.map(topic => {
+    const section =
+      progress.lesson.sectionsByTopic[topic];
+
+    if (!section) {
+      fail(
+        `Missing generated lesson section: ${topic}`
+      );
+    }
+
+    return section;
+  });
+
+  const lesson = {
+    title: progress.lesson.title,
+    introduction: progress.lesson.introduction,
+    sections,
+    learningOutcome: progress.lesson.learningOutcome
+  };
+
+  validateCompleteLesson(
+    lesson,
+    topics
+  );
+
+  console.log("");
+  console.log(
+    `All ${sections.length} lesson sections passed validation.`
+  );
+
+  return lesson;
+}
+
+
+/* ============================================================
+   TOPIC MCQ GENERATION
+============================================================ */
+
+async function generateCompleteTopicMcqs(
+  day,
+  topic
+) {
+  let attempt = 0;
+
+  while (true) {
+    attempt++;
+
+    console.log(
+      `  MCQ generation attempt ${attempt}: ${topic}`
+    );
+
+    try {
+      const result = await generateTopicMcqs(
+        buildMcqPrompt(day, topic)
+      );
+
+      if (!Array.isArray(result?.mcqs)) {
+        throw new Error(
+          "Groq did not return an mcqs array."
+        );
+      }
+
+      validateMcqs(
+        result.mcqs,
+        MIN_MCQS_PER_TOPIC,
+        MAX_MCQS_PER_TOPIC
+      );
+
+      const mcqs = result.mcqs.map(mcq => ({
+        ...mcq,
+        topic
+      }));
+
+      console.log(
+        `  Valid MCQs collected: ${mcqs.length}`
+      );
+
+      return mcqs;
+
+    } catch (error) {
+      if (error?.code === DAILY_QUOTA_ERROR) {
+        throw error;
+      }
+
+      console.warn(
+        `  Topic generation failed: ${error.message}`
+      );
+
+      console.warn(
+        `  Retrying the same topic: ${topic}`
+      );
+    }
+  }
+}
+
+
+/* ============================================================
+   MCQ DEDUPLICATION
+============================================================ */
+
 function uniqueMcqs(mcqs) {
   const seen = new Set();
   const result = [];
 
   for (const mcq of mcqs) {
     const key =
-      `${normalizeTopic(mcq.topic)}::${mcq.question
+      `${normalizeTopic(mcq.topic)}::${String(mcq.question)
         .trim()
         .toLowerCase()}`;
 
@@ -427,248 +964,260 @@ function uniqueMcqs(mcqs) {
 }
 
 
-/*
- * ------------------------------------------------------
- * EXACT TOPIC MATCH
- * ------------------------------------------------------
- */
-function topicMatches(
-  generatedTopic,
-  expectedTopic
-) {
-  return (
-    normalizeTopic(generatedTopic) ===
-    normalizeTopic(expectedTopic)
-  );
-}
+/* ============================================================
+   MCQ COUNT VALIDATION
+============================================================ */
 
-
-/*
- * ------------------------------------------------------
- * COMPLETE LESSON VALIDATION
- * ------------------------------------------------------
- */
-function validateCompleteLesson(
-  lesson,
-  topics
-) {
-  validateDayContent(
-    lesson,
-    undefined,
-    topics
-  );
-
-  if (
-    !Array.isArray(lesson.sections)
-  ) {
-    throw new Error(
-      "Lesson sections must be an array."
-    );
-  }
-
-  if (
-    lesson.sections.length !== topics.length
-  ) {
-    throw new Error(
-      `Lesson section count ${lesson.sections.length} does not equal syllabus topic count ${topics.length}.`
-    );
-  }
-
-  for (
-    let i = 0;
-    i < topics.length;
-    i++
-  ) {
-    const generatedTopic =
-      lesson.sections[i]?.topic;
-
-    const expectedTopic =
-      topics[i];
-
-    if (
-      !topicMatches(
-        generatedTopic,
-        expectedTopic
-      )
-    ) {
-      throw new Error(
-        `Section ${i + 1} topic mismatch. Expected "${expectedTopic}" but received "${generatedTopic}".`
-      );
-    }
-  }
-}
-
-
-/*
- * ------------------------------------------------------
- * GENERATE COMPLETE LESSON
- * ------------------------------------------------------
- */
-async function generateCompleteLesson(
-  day,
-  topics
-) {
-  let attempt = 0;
-
-  while (true) {
-    attempt++;
-
-    console.log("");
-    console.log(
-      `Lesson validation attempt: ${attempt}`
-    );
-
-    try {
-      let lesson =
-        await generateLesson(
-          buildLessonPrompt(day)
-        );
-
-      lesson =
-        normalizeGeneratedLesson(
-          lesson,
-          day
-        );
-
-      validateCompleteLesson(
-        lesson,
-        topics
-      );
-
-      console.log(
-        "Lesson validation: PASSED"
-      );
-
-      return lesson;
-
-    } catch (error) {
-      console.warn("");
-      console.warn(
-        "Lesson validation failed."
-      );
-      console.warn(
-        error.message
-      );
-      console.warn(
-        "Regenerating the SAME lesson..."
-      );
-      console.warn("");
-    }
-  }
-}
-
-
-/*
- * ------------------------------------------------------
- * GENERATE COMPLETE TOPIC MCQs
- * ------------------------------------------------------
- *
- * Required:
- *   minimum = 5
- *   maximum = 10
- *
- * If generation or validation fails, the SAME topic
- * is retried until it succeeds.
- */
-async function generateCompleteTopicMcqs(
-  day,
-  topic
-) {
-  let attempt = 0;
-
-  while (true) {
-    attempt++;
-
-    console.log(
-      `  MCQ generation attempt ${attempt}: ${topic}`
-    );
-
-    try {
-      const result =
-        await generateTopicMcqs(
-          buildMcqPrompt(
-            day,
-            topic
-          )
-        );
-
-      if (
-        !Array.isArray(
-          result?.mcqs
-        )
-      ) {
-        throw new Error(
-          "Groq did not return an mcqs array."
-        );
-      }
-
-      validateMcqs(
-        result.mcqs,
-        5,
-        10
-      );
-
-      const mcqs =
-        result.mcqs.map(mcq => ({
-          ...mcq,
-          topic
-        }));
-
-      console.log(
-        `  ✓ ${mcqs.length} valid MCQs collected`
-      );
-
-      return mcqs;
-
-    } catch (error) {
-      console.warn(
-        `  Topic failed: ${error.message}`
-      );
-
-      console.warn(
-        `  Retrying SAME topic: ${topic}`
-      );
-    }
-  }
-}
-
-
-/*
- * ------------------------------------------------------
- * VALIDATE MCQ COUNT PER TOPIC
- * ------------------------------------------------------
- */
 function validateMcqCountPerTopic(
   mcqs,
   topics
 ) {
   for (const topic of topics) {
-    const topicMcqCount =
-      mcqs.filter(
-        mcq =>
-          topicMatches(
-            mcq.topic,
-            topic
-          )
-      ).length;
+    const count = mcqs.filter(
+      mcq =>
+        topicMatches(mcq.topic, topic)
+    ).length;
 
     if (
-      topicMcqCount < 5 ||
-      topicMcqCount > 10
+      count < MIN_MCQS_PER_TOPIC ||
+      count > MAX_MCQS_PER_TOPIC
     ) {
       throw new Error(
-        `MCQ count failure for topic "${topic}": expected 5-10, received ${topicMcqCount}.`
+        `MCQ count failure for "${topic}": expected ${MIN_MCQS_PER_TOPIC}-${MAX_MCQS_PER_TOPIC}, received ${count}.`
       );
     }
   }
 }
 
 
-/*
- * ------------------------------------------------------
- * MAIN
- * ------------------------------------------------------
- */
+/* ============================================================
+   RESTORE AND VERIFY SAVED MCQs
+============================================================ */
+
+function restoreCompletedTopics(
+  progress,
+  topics
+) {
+  const completed = new Set(
+    progress.completedTopics
+  );
+
+  for (const topic of completed) {
+    if (!topics.includes(topic)) {
+      fail(
+        `Saved progress contains an unknown topic: ${topic}`
+      );
+    }
+
+    const mcqs =
+      progress.mcqsByTopic[topic];
+
+    if (!Array.isArray(mcqs)) {
+      fail(
+        `Saved progress is missing MCQs for topic: ${topic}`
+      );
+    }
+
+    validateMcqs(
+      mcqs,
+      MIN_MCQS_PER_TOPIC,
+      MAX_MCQS_PER_TOPIC
+    );
+
+    for (const mcq of mcqs) {
+      if (!topicMatches(mcq.topic, topic)) {
+        fail(
+          `Saved MCQ topic mismatch for: ${topic}`
+        );
+      }
+    }
+  }
+
+  let nextIndex = 0;
+
+  while (
+    nextIndex < topics.length &&
+    completed.has(topics[nextIndex])
+  ) {
+    nextIndex++;
+  }
+
+  for (
+    let i = nextIndex + 1;
+    i < topics.length;
+    i++
+  ) {
+    if (completed.has(topics[i])) {
+      fail(
+        `Progress order is invalid. Topic "${topics[i]}" is marked complete before an earlier topic.`
+      );
+    }
+  }
+
+  progress.nextTopicIndex =
+    nextIndex;
+
+  return nextIndex;
+}
+
+
+/* ============================================================
+   GENERATE ALL TOPIC MCQs WITH CHECKPOINTS
+============================================================ */
+
+async function generateAllTopicMcqs(
+  day,
+  topics,
+  progress,
+  progressFile
+) {
+  let nextIndex = restoreCompletedTopics(
+    progress,
+    topics
+  );
+
+  saveProgress(
+    progressFile,
+    progress
+  );
+
+  console.log("");
+  console.log(
+    `Resuming MCQ generation at topic ${nextIndex + 1}/${topics.length}.`
+  );
+
+  for (
+    let i = nextIndex;
+    i < topics.length;
+    i++
+  ) {
+    const topic = topics[i];
+
+    console.log("");
+    console.log(
+      `MCQ topic ${i + 1}/${topics.length}: ${topic}`
+    );
+
+    const topicMcqs =
+      await generateCompleteTopicMcqs(
+        day,
+        topic
+      );
+
+    progress.mcqsByTopic[topic] =
+      topicMcqs;
+
+    progress.completedTopics.push(topic);
+
+    progress.nextTopicIndex =
+      i + 1;
+
+    // Save immediately after every completed topic.
+    saveProgress(
+      progressFile,
+      progress
+    );
+  }
+
+  const allMcqs = [];
+
+  for (const topic of topics) {
+    const topicMcqs =
+      progress.mcqsByTopic[topic];
+
+    if (!Array.isArray(topicMcqs)) {
+      fail(
+        `Missing saved MCQs for topic: ${topic}`
+      );
+    }
+
+    allMcqs.push(...topicMcqs);
+  }
+
+  const mcqs = uniqueMcqs(allMcqs);
+
+  validateMcqCountPerTopic(
+    mcqs,
+    topics
+  );
+
+  return mcqs;
+}
+
+
+/* ============================================================
+   BUILD FINAL JSON
+============================================================ */
+
+function buildFinalLesson(
+  dayNumber,
+  courseDate,
+  publishAt,
+  lesson,
+  topics,
+  mcqs
+) {
+  return {
+    day: dayNumber,
+
+    courseDate,
+
+    publishAt,
+
+    title: lesson.title,
+
+    introduction: lesson.introduction,
+
+    sections: lesson.sections,
+
+    learningOutcome: lesson.learningOutcome,
+
+    mcqs,
+
+    generation: {
+      model:
+        process.env.GROQ_MODEL ||
+        "openai/gpt-oss-120b",
+
+      strategy:
+        "One validated Hindi lesson section per exact syllabus topic with resumable topic checkpoints and 5-10 MCQs per topic",
+
+      topicCount: topics.length,
+
+      mcqCount: mcqs.length
+    }
+  };
+}
+
+
+/* ============================================================
+   FINAL VALIDATION
+============================================================ */
+
+function validateFinalLesson(
+  generated,
+  topics
+) {
+  validateCompleteLesson(
+    generated,
+    topics
+  );
+
+  validateMcqs(
+    generated.mcqs
+  );
+
+  validateMcqCountPerTopic(
+    generated.mcqs,
+    topics
+  );
+}
+
+
+/* ============================================================
+   MAIN GENERATION
+============================================================ */
+
 async function main() {
   const syllabus =
     readJson(SYLLABUS_FILE);
@@ -676,15 +1225,12 @@ async function main() {
   const config =
     readJson(CONFIG_FILE);
 
-  const days =
-    getDays(syllabus);
+  const days = getDays(syllabus);
 
   const totalDays =
     Number(config.totalDays);
 
-  if (
-    days.length !== totalDays
-  ) {
+  if (days.length !== totalDays) {
     fail(
       `Syllabus contains ${days.length} days but config requires ${totalDays}.`
     );
@@ -697,9 +1243,17 @@ async function main() {
     lastDay + 1;
 
   console.log("");
-  console.log("==============================================");
-  console.log(" VIDHWAAN NEET — DAILY AI GENERATOR");
-  console.log("==============================================");
+  console.log(
+    "=============================================="
+  );
+
+  console.log(
+    " VIDHWAAN NEET — HINDI DAILY AI GENERATOR"
+  );
+
+  console.log(
+    "=============================================="
+  );
 
   console.log(
     `Last generated : ${lastDay}`
@@ -714,34 +1268,43 @@ async function main() {
   );
 
   console.log(
-    `Model          : ${
-      process.env.GROQ_MODEL ||
-      "openai/gpt-oss-120b"
-    }`
+    `Model          : ${process.env.GROQ_MODEL || "openai/gpt-oss-120b"}`
   );
 
   console.log(
-    "Strategy       : complete lesson + 5-10 MCQs per topic"
+    "Lesson strategy: one topic per Groq request"
   );
 
-  console.log("==============================================");
+  console.log(
+    "Checkpoint     : after every completed topic"
+  );
+
+  console.log(
+    "=============================================="
+  );
 
   if (nextDay > totalDays) {
     console.log(
-      "All 365 lessons are already generated."
+      "All lessons are already generated."
     );
+
     return;
   }
 
-  fs.mkdirSync(DATA_DIR, {
-    recursive: true
-  });
+  fs.mkdirSync(
+    DATA_DIR,
+    { recursive: true }
+  );
 
-  const outputFile =
-    path.join(
-      DATA_DIR,
-      `day-${String(nextDay).padStart(3, "0")}.json`
-    );
+  fs.mkdirSync(
+    PROGRESS_DIR,
+    { recursive: true }
+  );
+
+  const outputFile = path.join(
+    DATA_DIR,
+    `day-${String(nextDay).padStart(3, "0")}.json`
+  );
 
   if (fs.existsSync(outputFile)) {
     fail(
@@ -749,11 +1312,9 @@ async function main() {
     );
   }
 
-  const day =
-    days.find(
-      item =>
-        Number(item.day) === nextDay
-    );
+  const day = days.find(
+    item => Number(item.day) === nextDay
+  );
 
   if (!day) {
     fail(
@@ -773,16 +1334,14 @@ async function main() {
       config.publishTime
     );
 
-  /*
-   * ONLY day.topics are used.
-   *
-   * Repeated topics are skipped internally.
-   * syllabus.json is never modified.
-   */
   const topics =
     getTopics(day);
 
+  const progressFile =
+    getProgressFile(nextDay);
+
   console.log("");
+
   console.log(
     `Syllabus day : ${nextDay}`
   );
@@ -799,245 +1358,118 @@ async function main() {
     `Topics found : ${topics.length}`
   );
 
-  console.log("");
+  // Restore or create checkpoint before API requests.
+  const progress = loadProgress(
+    progressFile,
+    nextDay,
+    courseDate,
+    publishAt,
+    topics
+  );
 
-  for (
-    let i = 0;
-    i < topics.length;
-    i++
-  ) {
-    console.log(
-      `Topic ${i + 1}: ${topics[i]}`
-    );
-  }
-
-  /*
-   * ------------------------------------------------------
-   * STEP 1
-   * COMPLETE LESSON
-   * ------------------------------------------------------
-   */
+  /* --------------------------------------------------------
+     STEP 1 — LESSON SECTIONS
+  -------------------------------------------------------- */
 
   console.log("");
   console.log(
-    "STEP 1 — Generating complete lesson..."
+    "STEP 1 — Generating or restoring topic-wise Hindi lesson sections..."
   );
 
   const lesson =
     await generateCompleteLesson(
       day,
-      topics
+      topics,
+      progress,
+      progressFile
     );
 
   console.log(
     `Lesson sections: ${lesson.sections.length}`
   );
 
-  /*
-   * ------------------------------------------------------
-   * STEP 2
-   * TOPIC-WISE MCQs
-   * ------------------------------------------------------
-   */
+  /* --------------------------------------------------------
+     STEP 2 — TOPIC MCQs
+  -------------------------------------------------------- */
 
   console.log("");
   console.log(
-    "STEP 2 — Generating topic-wise NEET MCQs..."
+    "STEP 2 — Generating or restoring topic-wise Hindi MCQs..."
   );
 
-  const allMcqs = [];
-
-  for (
-    let i = 0;
-    i < topics.length;
-    i++
-  ) {
-    const topic =
-      topics[i];
-
-    console.log("");
-    console.log(
-      `MCQ ${i + 1}/${topics.length}: ${topic}`
-    );
-
-    const topicMcqs =
-      await generateCompleteTopicMcqs(
-        day,
-        topic
-      );
-
-    allMcqs.push(
-      ...topicMcqs
-    );
-  }
-
-  /*
-   * Remove exact duplicate questions within
-   * the SAME topic only.
-   */
   const mcqs =
-    uniqueMcqs(allMcqs);
+    await generateAllTopicMcqs(
+      day,
+      topics,
+      progress,
+      progressFile
+    );
 
-  console.log("");
-  console.log(
-    `Valid MCQs collected: ${mcqs.length}`
+  /* --------------------------------------------------------
+     STEP 3 — FINAL JSON
+  -------------------------------------------------------- */
+
+  const generated =
+    buildFinalLesson(
+      nextDay,
+      courseDate,
+      publishAt,
+      lesson,
+      topics,
+      mcqs
+    );
+
+  validateFinalLesson(
+    generated,
+    topics
   );
 
-  /*
-   * ------------------------------------------------------
-   * FINAL PER-TOPIC MCQ COUNT
-   * ------------------------------------------------------
-   */
-
-  try {
-    validateMcqCountPerTopic(
-      mcqs,
-      topics
-    );
-  } catch (error) {
-    fail(
-      `Final MCQ validation failed:\n${error.message}`
-    );
-  }
-
-  /*
-   * ------------------------------------------------------
-   * FINAL OBJECT
-   * ------------------------------------------------------
-   */
-
-  const generated = {
-    day: nextDay,
-
-    courseDate,
-
-    publishAt,
-
-    title:
-      lesson.title,
-
-    introduction:
-      lesson.introduction,
-
-    sections:
-      lesson.sections,
-
-    learningOutcome:
-      lesson.learningOutcome,
-
-    mcqs,
-
-    generation: {
-      model:
-        process.env.GROQ_MODEL ||
-        "openai/gpt-oss-120b",
-
-      strategy:
-        "5-10 MCQs per exact syllabus topic",
-
-      topicCount:
-        topics.length,
-
-      mcqCount:
-        mcqs.length
-    }
-  };
-
-  /*
-   * ------------------------------------------------------
-   * FINAL SAFETY VALIDATION
-   * ------------------------------------------------------
-   */
-
-  try {
-    validateCompleteLesson(
-      generated,
-      topics
-    );
-
-    validateMcqs(
-      generated.mcqs
-    );
-
-    validateMcqCountPerTopic(
-      generated.mcqs,
-      topics
-    );
-
-  } catch (error) {
-    fail(
-      `Final validation failed:\n${error.message}`
-    );
-  }
-
-  /*
-   * ------------------------------------------------------
-   * WRITE ONLY AFTER ALL VALIDATION PASSES
-   * ------------------------------------------------------
-   */
-
-  fs.writeFileSync(
+  // Write final file atomically.
+  writeJsonAtomic(
     outputFile,
-    JSON.stringify(
-      generated,
-      null,
-      2
-    ) + "\n",
-    "utf8"
+    generated
   );
 
-  /*
-   * ------------------------------------------------------
-   * READ THE ACTUAL WRITTEN FILE AGAIN
-   * ------------------------------------------------------
-   */
-
+  // Validate the exact written file.
   try {
     const saved =
-      JSON.parse(
-        fs.readFileSync(
-          outputFile,
-          "utf8"
-        )
-      );
+      readJson(outputFile);
 
-    validateCompleteLesson(
+    validateFinalLesson(
       saved,
-      topics
-    );
-
-    validateMcqs(
-      saved.mcqs
-    );
-
-    validateMcqCountPerTopic(
-      saved.mcqs,
       topics
     );
 
   } catch (error) {
     fs.rmSync(
       outputFile,
-      {
-        force: true
-      }
+      { force: true }
     );
 
-    fail(
-      `Written file validation failed:\n${error.message}`
+    throw new Error(
+      `Written file validation failed: ${error.message}`
     );
   }
 
-  /*
-   * ------------------------------------------------------
-   * SUCCESS
-   * ------------------------------------------------------
-   */
+  // Remove checkpoint only after successful validation.
+  fs.rmSync(
+    progressFile,
+    { force: true }
+  );
 
   console.log("");
-  console.log("==============================================");
-  console.log(" DAILY NEET LESSON GENERATED");
-  console.log("==============================================");
+
+  console.log(
+    "=============================================="
+  );
+
+  console.log(
+    " DAILY HINDI NEET LESSON GENERATED"
+  );
+
+  console.log(
+    "=============================================="
+  );
 
   console.log(
     `Day       : ${nextDay}`
@@ -1067,14 +1499,70 @@ async function main() {
     "Validation: PASSED"
   );
 
-  console.log("==============================================");
+  console.log(
+    "Checkpoint: REMOVED AFTER SUCCESS"
+  );
+
+  console.log(
+    "=============================================="
+  );
 }
 
 
+/* ============================================================
+   ERROR HANDLING
+============================================================ */
+
 main().catch(error => {
-  fail(
+  console.error("");
+
+  console.error(
+    "=============================================="
+  );
+
+  if (error?.code === DAILY_QUOTA_ERROR) {
+    console.error(
+      " GROQ DAILY QUOTA EXHAUSTED"
+    );
+
+    console.error(
+      " Generation paused safely."
+    );
+
+    console.error(
+      " Completed lesson sections and MCQ topics are checkpointed."
+    );
+
+    console.error(
+      " The next workflow run can resume from saved progress."
+    );
+
+    console.error(
+      " No incomplete lesson will be published."
+    );
+
+    console.error(
+      "=============================================="
+    );
+
+    process.exitCode = 2;
+
+    return;
+  }
+
+  console.error(
+    " VIDHWAAN NEET — GENERATION FAILED"
+  );
+
+  console.error(
     error?.stack ||
     error?.message ||
     String(error)
   );
+
+  console.error(
+    "=============================================="
+  );
+
+  process.exitCode = 1;
 });

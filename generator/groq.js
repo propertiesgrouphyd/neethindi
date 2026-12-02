@@ -1,3 +1,4 @@
+
 const GROQ_API_URL =
   "https://api.groq.com/openai/v1/chat/completions";
 
@@ -5,252 +6,257 @@ const MODEL =
   process.env.GROQ_MODEL ||
   "openai/gpt-oss-120b";
 
+const API_KEYS = [
+  process.env.GROQ_API_KEY,
+  process.env.GROQ_API_KEY_2
+].filter(Boolean);
+
+let activeApiKeyIndex = 0;
+
+const DAILY_QUOTA_ERROR =
+  "GROQ_DAILY_QUOTA_EXHAUSTED";
+
+const MAX_RETRIES = 10;
 
 function sleep(ms) {
-  return new Promise(
-    resolve => setTimeout(resolve, ms)
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function getActiveApiKey() {
+  return API_KEYS[activeApiKeyIndex];
+}
+
+/*
+ * DAILY QUOTA DETECTION
+ *
+ * Do not confuse requests-per-minute or
+ * tokens-per-minute limits with daily limits.
+ */
+function isDailyQuotaExceeded(error) {
+  const message = [
+    error?.message,
+    error?.responseBody,
+    error?.code
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  return (
+    /\brequests?\s+per\s+day\b/.test(message) ||
+    /\btokens?\s+per\s+day\b/.test(message) ||
+    /\bdaily\s+(request|token)\s+(limit|quota)\b/.test(message) ||
+    /\b(request|token)\s+(daily|per-day)\s+(limit|quota)\b/.test(message) ||
+    /\brpd\b/.test(message) ||
+    /\btpd\b/.test(message)
   );
 }
 
+function createDailyQuotaError(label, reason) {
+  const error = new Error(
+    `${label}: Daily Groq quota exhausted. ${reason}`
+  );
+
+  error.name = "GroqDailyQuotaError";
+  error.code = DAILY_QUOTA_ERROR;
+
+  return error;
+}
 
 /*
- * ------------------------------------------------------
- * GROQ RATE-LIMIT RESET DELAY
- * ------------------------------------------------------
- *
- * Priority:
- *
- * 1. retry-after
- * 2. x-ratelimit-reset-tokens
- * 3. safe 61-second fallback
+ * SWITCH TO SECONDARY API KEY
  */
-function getResetDelay(response) {
-  const retryAfter =
-    response.headers.get(
-      "retry-after"
-    );
-
-  if (retryAfter) {
-    const seconds =
-      Number.parseFloat(
-        retryAfter
-      );
-
-    if (Number.isFinite(seconds)) {
-      return Math.max(
-        1000,
-        Math.ceil(
-          seconds * 1000
-        ) + 1000
-      );
-    }
+function switchToSecondaryKey(label) {
+  if (activeApiKeyIndex !== 0) {
+    return false;
   }
 
+  if (!API_KEYS[1]) {
+    throw createDailyQuotaError(
+      label,
+      "GROQ_API_KEY_2 is not configured."
+    );
+  }
+
+  activeApiKeyIndex = 1;
+
+  console.log("");
+  console.log(
+    `${label}: Primary API key daily quota exhausted.`
+  );
+
+  console.log(
+    `${label}: Switching to GROQ_API_KEY_2.`
+  );
+
+  return true;
+}
+
+/*
+ * RATE LIMIT RESET DELAY
+ */
+function parseResetTime(value) {
+  if (!value) return null;
+
+  const match = String(value).match(
+    /(\d+(?:\.\d+)?)(ms|s|m|h)?/i
+  );
+
+  if (!match) return null;
+
+  const number = Number(match[1]);
+  const unit = (match[2] || "s").toLowerCase();
+
+  if (!Number.isFinite(number)) return null;
+
+  let milliseconds = number * 1000;
+
+  if (unit === "ms") {
+    milliseconds = number;
+  } else if (unit === "m") {
+    milliseconds = number * 60 * 1000;
+  } else if (unit === "h") {
+    milliseconds = number * 60 * 60 * 1000;
+  }
+
+  return Math.max(
+    1000,
+    Math.ceil(milliseconds) + 1000
+  );
+}
+
+function getResetDelay(response) {
+  const retryAfter =
+    response?.headers?.get("retry-after");
+
+  const retryDelay = parseResetTime(retryAfter);
+
+  if (retryDelay) {
+    return retryDelay;
+  }
+
+  const resetRequests =
+    response?.headers?.get(
+      "x-ratelimit-reset-requests"
+    );
+
+  const requestDelay = parseResetTime(resetRequests);
+
+  if (requestDelay) {
+    return requestDelay;
+  }
 
   const resetTokens =
-    response.headers.get(
+    response?.headers?.get(
       "x-ratelimit-reset-tokens"
     );
 
-  if (resetTokens) {
-    const match =
-      resetTokens.match(
-        /(\d+(?:\.\d+)?)(ms|s|m|h)?/
-      );
+  const tokenDelay = parseResetTime(resetTokens);
 
-    if (match) {
-      const value =
-        Number.parseFloat(
-          match[1]
-        );
-
-      const unit =
-        match[2] || "s";
-
-      let milliseconds =
-        value * 1000;
-
-      if (unit === "ms") {
-        milliseconds = value;
-      }
-
-      else if (unit === "m") {
-        milliseconds =
-          value * 60 * 1000;
-      }
-
-      else if (unit === "h") {
-        milliseconds =
-          value * 60 * 60 * 1000;
-      }
-
-      return Math.max(
-        1000,
-        Math.ceil(
-          milliseconds
-        ) + 1000
-      );
-    }
+  if (tokenDelay) {
+    return tokenDelay;
   }
 
-
-  /*
-   * Safe fallback when Groq does not provide
-   * a usable reset header.
-   */
   return 61000;
 }
 
-
 /*
- * ------------------------------------------------------
  * GROQ API REQUEST
- * ------------------------------------------------------
  */
-async function request(
-  prompt,
-  maxTokens
-) {
-  const apiKey =
-    process.env.GROQ_API_KEY;
-
-
+async function request(prompt, maxTokens, apiKey) {
   if (!apiKey) {
-    throw new Error(
-      "GROQ_API_KEY is not set."
-    );
+    throw new Error("GROQ_API_KEY is not set.");
   }
 
+  let response;
 
-  const response =
-    await fetch(
-      GROQ_API_URL,
-      {
-        method: "POST",
+  try {
+    response = await fetch(GROQ_API_URL, {
+      method: "POST",
 
-        headers: {
-          "Content-Type":
-            "application/json",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${apiKey}`
+      },
 
-          "Authorization":
-            `Bearer ${apiKey}`
+      body: JSON.stringify({
+        model: MODEL,
+        temperature: 0.15,
+        max_tokens: maxTokens,
+
+        response_format: {
+          type: "json_object"
         },
 
-        body: JSON.stringify({
-          model: MODEL,
+        messages: [
+          {
+            role: "system",
 
-          temperature: 0.15,
-
-          max_tokens:
-            maxTokens,
-
-          response_format: {
-            type: "json_object"
+            content:
+              "You are a precise NEET-UG educational content generator. " +
+              "Return ONLY valid JSON. " +
+              "Never invent syllabus content. " +
+              "Follow the requested JSON structure exactly. " +
+              "Never return markdown, code fences, comments, or explanatory text. " +
+              "For lesson generation, learningOutcome MUST ALWAYS be a JSON array of strings. " +
+              "For MCQ generation, mcqs MUST be an array and answer MUST be a zero-based integer 0, 1, 2, or 3."
           },
 
-          messages: [
-            {
-              role: "system",
+          {
+            role: "user",
+            content: prompt
+          }
+        ]
+      })
+    });
+  } catch (error) {
+    error.isNetworkError = true;
+    throw error;
+  }
 
-              content:
-                "You are a precise NEET-UG educational content generator. " +
-                "Return ONLY valid JSON. " +
-                "Never invent syllabus content. " +
-                "Follow the requested JSON structure exactly. " +
-                "Never return markdown, code fences, comments, or explanatory text. " +
-                "For lesson generation, learningOutcome MUST ALWAYS be a JSON array of strings. " +
-                "For MCQ generation, mcqs MUST be an array and answer MUST be a zero-based integer 0, 1, 2, or 3."
-            },
+  const responseText = await response.text();
 
-            {
-              role: "user",
-
-              content:
-                prompt
-            }
-          ]
-        })
-      }
-    );
-
-
-  const text =
-    await response.text();
-
-
-  /*
-   * ----------------------------------------------------
-   * HTTP ERROR
-   * ----------------------------------------------------
-   */
   if (!response.ok) {
-    let message =
-      text;
-
+    let message = responseText;
 
     try {
-      const parsed =
-        JSON.parse(text);
+      const parsed = JSON.parse(responseText);
 
       message =
         parsed?.error?.message ||
         parsed?.error?.code ||
-        text;
-
+        responseText;
     } catch {
-      /*
-       * Keep raw response text.
-       */
+      // Keep original response text.
     }
 
+    const error = new Error(
+      `Groq HTTP ${response.status}: ${message}`
+    );
 
-    const error =
-      new Error(
-        `Groq HTTP ${response.status}: ${message}`
-      );
-
-
-    error.status =
-      response.status;
-
-    error.response =
-      response;
-
-    error.resetDelay =
-      getResetDelay(
-        response
-      );
-
+    error.status = response.status;
+    error.response = response;
+    error.responseBody = responseText;
+    error.resetDelay = getResetDelay(response);
 
     throw error;
   }
 
-
-  /*
-   * ----------------------------------------------------
-   * PARSE GROQ API RESPONSE
-   * ----------------------------------------------------
-   */
   let result;
 
-
   try {
-    result =
-      JSON.parse(text);
-
+    result = JSON.parse(responseText);
   } catch {
     throw new Error(
       "Groq returned invalid API JSON."
     );
   }
 
-
   const content =
     result?.choices?.[0]?.message?.content;
 
-
   if (
-    !content ||
+    typeof content !== "string" ||
     !content.trim()
   ) {
     throw new Error(
@@ -258,53 +264,25 @@ async function request(
     );
   }
 
-
   return content.trim();
 }
 
-
 /*
- * ------------------------------------------------------
  * PARSE MODEL JSON
- * ------------------------------------------------------
- *
- * The API response itself is JSON, but the model's
- * message content is another JSON document.
- *
- * Markdown fences are removed defensively if the model
- * ever returns them despite the system instruction.
  */
 function parseJson(text) {
-  let cleaned =
-    String(text).trim();
+  let cleaned = String(text).trim();
 
-
-  if (
-    cleaned.startsWith("```")
-  ) {
-    cleaned =
-      cleaned
-        .replace(
-          /^```json\s*/i,
-          ""
-        )
-        .replace(
-          /^```\s*/,
-          ""
-        )
-        .replace(
-          /\s*```$/,
-          ""
-        )
-        .trim();
+  if (cleaned.startsWith("```")) {
+    cleaned = cleaned
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/\s*```$/, "")
+      .trim();
   }
 
-
   try {
-    return JSON.parse(
-      cleaned
-    );
-
+    return JSON.parse(cleaned);
   } catch {
     throw new Error(
       "Groq returned invalid lesson/MCQ JSON content."
@@ -312,36 +290,18 @@ function parseJson(text) {
   }
 }
 
-
 /*
- * ------------------------------------------------------
- * RETRY GROQ REQUEST
- * ------------------------------------------------------
+ * GROQ REQUEST WITH RETRIES
  *
- * CRITICAL BEHAVIOR:
+ * Daily quota:
+ *   Switch to secondary key.
+ *   If both keys are exhausted, stop immediately.
  *
- * 429:
- *   Wait for token reset.
- *   Retry EXACT SAME request.
+ * RPM / TPM:
+ *   Wait and retry the same request.
  *
- * Temporary server errors:
- *   Retry SAME request.
- *
- * Invalid model JSON:
- *   Retry SAME request.
- *
- * 400:
- *   Fatal.
- *   Do NOT retry forever because the exact same
- *   malformed request will normally produce the
- *   exact same 400 response.
- *
- * 413:
- *   Fatal because the request is too large.
- *
- * Network/fetch errors:
- *   Retry SAME request because the request may never
- *   have reached Groq.
+ * Temporary errors:
+ *   Retry a limited number of times.
  */
 async function callWithRetry(
   prompt,
@@ -350,233 +310,125 @@ async function callWithRetry(
 ) {
   let attempt = 0;
 
-
-  while (true) {
+  while (attempt < MAX_RETRIES) {
     attempt++;
 
-
     try {
-      console.log(
-        `${label}: Groq attempt ${attempt}`
-      );
+      const apiKey = getActiveApiKey();
 
-
-      const raw =
-        await request(
-          prompt,
-          maxTokens
+      if (!apiKey) {
+        throw new Error(
+          "GROQ_API_KEY is not configured."
         );
+      }
 
-
-      return parseJson(
-        raw
+      console.log(
+        `${label}: Groq attempt ${attempt}/${MAX_RETRIES}`
       );
 
+      const raw = await request(
+        prompt,
+        maxTokens,
+        apiKey
+      );
+
+      return parseJson(raw);
 
     } catch (error) {
-      const status =
-        error?.status;
-
+      const status = error?.status;
 
       /*
-       * ------------------------------------------------
-       * 429 — RATE LIMIT / TPM
-       * ------------------------------------------------
-       *
-       * NEVER skip the current request.
-       *
-       * Wait until tokens become available and send
-       * the EXACT SAME prompt again.
+       * DAILY QUOTA EXHAUSTED
        */
       if (
-        status === 429
+        status === 429 &&
+        isDailyQuotaExceeded(error)
       ) {
-        const delay =
-          error?.resetDelay ||
-          61000;
+        if (activeApiKeyIndex === 0) {
+          switchToSecondaryKey(label);
 
-
-        const seconds =
-          Math.ceil(
-            delay / 1000
+          console.log(
+            `${label}: Retrying the same request with the secondary key.`
           );
 
+          continue;
+        }
+
+        throw createDailyQuotaError(
+          label,
+          "Both configured API keys have exhausted their daily quota."
+        );
+      }
+
+      /*
+       * ORDINARY RATE LIMIT
+       */
+      if (status === 429) {
+        const delay =
+          error?.resetDelay || 61000;
 
         console.log("");
+        console.log(
+          `${label}: Groq temporary rate limit reached.`
+        );
 
         console.log(
-          `${label}: Groq rate limit reached.`
+          `${label}: Waiting ${Math.ceil(delay / 1000)} seconds.`
         );
 
-        console.log(
-          `${label}: Waiting ${seconds} seconds for tokens to become available...`
-        );
+        if (attempt >= MAX_RETRIES) {
+          throw error;
+        }
 
-
-        await sleep(
-          delay
-        );
-
-
-        console.log(
-          `${label}: Token wait complete. Retrying the SAME request...`
-        );
-
-
+        await sleep(delay);
         continue;
       }
 
-
       /*
-       * ------------------------------------------------
-       * TEMPORARY GROQ ERRORS
-       * ------------------------------------------------
-       *
-       * Retry the SAME request.
+       * TEMPORARY SERVER ERRORS
        */
       if (
         status === 408 ||
         status === 409 ||
-        status === 422 ||
         status === 500 ||
         status === 502 ||
         status === 503 ||
-        status === 504
+        status === 504 ||
+        error?.isNetworkError
       ) {
-        const delay =
-          Math.min(
-            60000,
-            Math.max(
-              5000,
-              attempt * 5000
-            )
-          );
+        if (attempt >= MAX_RETRIES) {
+          throw error;
+        }
 
-
-        console.log(
-          `${label}: Temporary Groq error (${status}). Waiting ${Math.ceil(delay / 1000)} seconds...`
-        );
-
-
-        await sleep(
-          delay
-        );
-
-
-        continue;
-      }
-
-
-      /*
-       * ------------------------------------------------
-       * INVALID MODEL JSON / NETWORK ERROR
-       * ------------------------------------------------
-       *
-       * When there is no HTTP status, this is normally
-       * a network/fetch error or a malformed model
-       * response.
-       *
-       * Retry the SAME request.
-       */
-      if (!status) {
-        const delay =
-          Math.min(
-            60000,
-            Math.max(
-              5000,
-              attempt * 5000
-            )
-          );
-
-
-        console.log(
-          `${label}: ${error.message}`
-        );
-
-        console.log(
-          `${label}: Retrying the SAME request after ${Math.ceil(delay / 1000)} seconds...`
-        );
-
-
-        await sleep(
-          delay
-        );
-
-
-        continue;
-      }
-
-
-      /*
-       * ------------------------------------------------
-       * 400 — BAD REQUEST
-       * ------------------------------------------------
-       *
-       * Do NOT retry forever.
-       *
-       * The request itself must be corrected.
-       */
-      if (
-        status === 400
-      ) {
-        throw error;
-      }
-
-
-      /*
-       * ------------------------------------------------
-       * 413 — REQUEST TOO LARGE
-       * ------------------------------------------------
-       *
-       * Retrying the identical request cannot solve
-       * the size problem.
-       */
-      if (
-        status === 413
-      ) {
-        throw error;
-      }
-
-
-      /*
-       * ------------------------------------------------
-       * UNEXPECTED HTTP ERROR
-       * ------------------------------------------------
-       *
-       * Retry the SAME request rather than silently
-       * losing the current lesson/topic.
-       */
-      const delay =
-        Math.min(
+        const delay = Math.min(
           60000,
-          Math.max(
-            5000,
-            attempt * 5000
-          )
+          Math.max(5000, attempt * 5000)
         );
 
+        console.log(
+          `${label}: Temporary error. Retrying in ${Math.ceil(delay / 1000)} seconds.`
+        );
 
-      console.log(
-        `${label}: Groq HTTP ${status}. Retrying the SAME request after ${Math.ceil(delay / 1000)} seconds...`
-      );
+        await sleep(delay);
+        continue;
+      }
 
-
-      await sleep(
-        delay
-      );
+      /*
+       * INVALID REQUEST / FATAL ERRORS
+       */
+      throw error;
     }
   }
+
+  throw new Error(
+    `${label}: Maximum Groq retry attempts reached.`
+  );
 }
 
-
 /*
- * ------------------------------------------------------
  * LESSON GENERATION
- * ------------------------------------------------------
  */
-export async function generateLesson(
-  prompt
-) {
+export async function generateLesson(prompt) {
   return callWithRetry(
     prompt,
     3500,
@@ -584,15 +436,10 @@ export async function generateLesson(
   );
 }
 
-
 /*
- * ------------------------------------------------------
  * TOPIC MCQ GENERATION
- * ------------------------------------------------------
  */
-export async function generateTopicMcqs(
-  prompt
-) {
+export async function generateTopicMcqs(prompt) {
   return callWithRetry(
     prompt,
     2500,

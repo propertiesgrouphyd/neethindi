@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: vidhwaan-neet-daily-generation
@@ -13,13 +14,15 @@ concurrency:
 
 jobs:
   generate:
-    name: Generate One NEET Lesson
+    name: Generate or Resume Hindi NEET Lesson
     runs-on: ubuntu-latest
 
     steps:
+
       # ------------------------------------------------------
       # CHECKOUT
       # ------------------------------------------------------
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -28,6 +31,7 @@ jobs:
       # ------------------------------------------------------
       # NODE
       # ------------------------------------------------------
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -37,70 +41,222 @@ jobs:
       # ------------------------------------------------------
       # DEPENDENCIES
       # ------------------------------------------------------
+
       - name: Install dependencies
         run: npm ci
 
       # ------------------------------------------------------
-      # SYLLABUS VALIDATION
+      # VALIDATE SYLLABUS
       # ------------------------------------------------------
+
       - name: Validate syllabus
         run: |
           set -euo pipefail
 
           echo "============================================================"
-          echo " VIDHWAAN NEET — SYLLABUS VALIDATION"
+          echo " VIDHWAAN NEET HINDI — SYLLABUS VALIDATION"
           echo "============================================================"
 
           npm run validate
 
       # ------------------------------------------------------
-      # GROQ SECRET VALIDATION
+      # VALIDATE GROQ SECRETS
       # ------------------------------------------------------
-      - name: Validate Groq secret
+
+      - name: Validate Groq secrets
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_API_KEY_2: ${{ secrets.GROQ_API_KEY_2 }}
         run: |
           set -euo pipefail
 
           if [ -z "${GROQ_API_KEY:-}" ]; then
-            echo "ERROR: GROQ_API_KEY GitHub Secret is missing."
+            echo "ERROR: GROQ_API_KEY is missing."
+            exit 1
+          fi
+
+          if [ -z "${GROQ_API_KEY_2:-}" ]; then
+            echo "ERROR: GROQ_API_KEY_2 is missing."
             exit 1
           fi
 
           case "$GROQ_API_KEY" in
-            gsk_*)
-              echo "GROQ_API_KEY configured."
-              ;;
+            gsk_*) echo "Primary API key configured." ;;
             *)
-              echo "ERROR: Unexpected Groq key format."
+              echo "ERROR: Invalid primary API key format."
+              exit 1
+              ;;
+          esac
+
+          case "$GROQ_API_KEY_2" in
+            gsk_*) echo "Secondary API key configured." ;;
+            *)
+              echo "ERROR: Invalid secondary API key format."
               exit 1
               ;;
           esac
 
       # ------------------------------------------------------
-      # GENERATE EXACTLY ONE DAY
+      # RESTORE PREVIOUS CHECKPOINT
       # ------------------------------------------------------
-      - name: Generate next daily lesson
+
+      - name: Restore previous generation progress
         env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          GROQ_MODEL: openai/gpt-oss-120b
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
+
+          mkdir -p generator-progress
+
+          echo "============================================================"
+          echo " VIDHWAAN NEET HINDI — RESTORE GENERATION PROGRESS"
+          echo "============================================================"
+
+          RUNS=$(gh api \
+            "repos/${GH_REPO}/actions/workflows/daily-ai-lesson.yml/runs?branch=main&status=completed&per_page=30" \
+            --jq '.workflow_runs[] | select(.id != '"${CURRENT_RUN_ID}"') | .id')
+
+          FOUND=false
+
+          for RUN_ID in $RUNS; do
+
+            echo "Checking run: $RUN_ID"
+
+            ARTIFACT_ID=$(gh api \
+              "repos/${GH_REPO}/actions/runs/${RUN_ID}/artifacts" \
+              --jq '.artifacts[] | select(.name == "neet-generation-progress" and .expired == false) | .id' \
+              | head -n 1)
+
+            if [ -z "$ARTIFACT_ID" ]; then
+              continue
+            fi
+
+            echo "Progress artifact found in run: $RUN_ID"
+
+            mkdir -p /tmp/neet-progress-artifact
+
+            curl --fail --silent --show-error --location \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GH_REPO}/actions/artifacts/${ARTIFACT_ID}/zip" \
+              --output /tmp/neet-progress-artifact/progress.zip
+
+            unzip -o \
+              /tmp/neet-progress-artifact/progress.zip \
+              -d generator-progress
+
+            FOUND=true
+
+            echo "Progress restored successfully."
+
+            break
+
+          done
+
+          if [ "$FOUND" = false ]; then
+            echo "No previous progress artifact found."
+            echo "Starting a new generation."
+          fi
+
+          echo ""
+          echo "Restored checkpoint files:"
+
+          find generator-progress \
+            -maxdepth 3 \
+            -type f \
+            -print
+
+      # ------------------------------------------------------
+      # GENERATE OR RESUME
+      # ------------------------------------------------------
+
+      - name: Generate or resume Hindi daily lesson
+        id: generate
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_API_KEY_2: ${{ secrets.GROQ_API_KEY_2 }}
+          GROQ_MODEL: openai/gpt-oss-120b
+        run: |
+          set -uo pipefail
 
           echo "============================================================"
           echo " VIDHWAAN NEET — HINDI DAILY AI GENERATION"
           echo "============================================================"
 
+          set +e
+
           node generator/generate-day.js
 
+          EXIT_CODE=$?
+
+          set -e
+
+          if [ "$EXIT_CODE" -eq 0 ]; then
+
+            echo "quota_exhausted=false" >> "$GITHUB_OUTPUT"
+
+            echo "Generation completed successfully."
+
+          elif [ "$EXIT_CODE" -eq 2 ]; then
+
+            echo "quota_exhausted=true" >> "$GITHUB_OUTPUT"
+
+            echo "Groq daily quota exhausted."
+            echo "Saving generation progress."
+
+          else
+
+            echo "Generation failed with exit code: $EXIT_CODE"
+
+            exit "$EXIT_CODE"
+
+          fi
+
       # ------------------------------------------------------
-      # VERIFY GENERATED FILES
+      # UPLOAD CHECKPOINT
       # ------------------------------------------------------
-      - name: Verify generated lesson
+
+      - name: Save generation progress artifact
+        if: steps.generate.outputs.quota_exhausted == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: neet-generation-progress
+          path: generator-progress/
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 6
+
+      # ------------------------------------------------------
+      # REPORT PAUSED GENERATION
+      # ------------------------------------------------------
+
+      - name: Report paused generation
+        if: steps.generate.outputs.quota_exhausted == 'true'
+        run: |
+          echo "============================================================"
+          echo " VIDHWAAN NEET HINDI — GENERATION PAUSED"
+          echo "============================================================"
+
+          echo "Checkpoint uploaded successfully."
+          echo "Run this workflow again after Groq quota resets."
+          echo "The generator will resume from saved progress."
+          echo "Completed topics will not be generated again."
+          echo "No incomplete lesson will be published."
+
+      # ------------------------------------------------------
+      # VERIFY GENERATED HINDI LESSON FILES
+      # ------------------------------------------------------
+
+      - name: Verify generated Hindi lesson
+        if: steps.generate.outputs.quota_exhausted != 'true'
         run: |
           set -euo pipefail
 
-          mkdir -p public/data
+          echo "============================================================"
+          echo " VIDHWAAN NEET HINDI — LESSON VERIFICATION"
+          echo "============================================================"
 
           python3 <<'PY'
           import json
@@ -116,12 +272,12 @@ jobs:
 
           if len(files) > 365:
               raise SystemExit(
-                  f"ERROR: More than 365 lesson files exist: {len(files)}"
+                  f"ERROR: More than 365 lesson files: {len(files)}"
               )
 
           if not files:
               raise SystemExit(
-                  "ERROR: No lesson files exist after generation."
+                  "ERROR: No lesson files found."
               )
 
           hindi_pattern = re.compile(r"[\u0900-\u097F]")
@@ -139,129 +295,145 @@ jobs:
 
           expected = 1
 
-          for f in files:
-              match = re.fullmatch(r"day-(\d{3})", f.stem)
+          for file in files:
+
+              match = re.fullmatch(
+                  r"day-(\d{3})",
+                  file.stem
+              )
 
               if not match:
                   raise SystemExit(
-                      f"ERROR: Invalid lesson filename: {f.name}"
+                      f"ERROR: Invalid filename: {file.name}"
                   )
 
               day = int(match.group(1))
 
               if day != expected:
                   raise SystemExit(
-                      f"ERROR: Lesson sequence broken. "
-                      f"Expected Day {expected}, found Day {day}"
+                      f"ERROR: Expected Day {expected}, found Day {day}"
                   )
 
               try:
                   content = json.loads(
-                      f.read_text(encoding="utf-8")
+                      file.read_text(encoding="utf-8")
                   )
-              except Exception as e:
+              except Exception as error:
                   raise SystemExit(
-                      f"ERROR: Invalid JSON in {f}: {e}"
+                      f"ERROR: Invalid JSON in {file.name}: {error}"
                   )
 
               if int(content.get("day", 0)) != day:
                   raise SystemExit(
-                      f"ERROR: {f}: day metadata mismatch."
+                      f"ERROR: {file.name}: day mismatch."
                   )
 
               if not content.get("courseDate"):
                   raise SystemExit(
-                      f"ERROR: {f}: missing courseDate."
+                      f"ERROR: {file.name}: missing courseDate."
                   )
 
               if not content.get("publishAt"):
                   raise SystemExit(
-                      f"ERROR: {f}: missing publishAt."
+                      f"ERROR: {file.name}: missing publishAt."
                   )
 
               require_hindi(
                   content.get("title"),
-                  f"{f.name}: title"
+                  f"{file.name}: title"
               )
 
               require_hindi(
                   content.get("introduction"),
-                  f"{f.name}: introduction"
+                  f"{file.name}: introduction"
               )
 
               sections = content.get("sections")
 
               if not isinstance(sections, list) or not sections:
                   raise SystemExit(
-                      f"ERROR: {f}: sections must be a non-empty array."
+                      f"ERROR: {file.name}: sections must be a non-empty array."
                   )
 
               outcomes = content.get("learningOutcome")
 
               if not isinstance(outcomes, list) or not outcomes:
                   raise SystemExit(
-                      f"ERROR: {f}: learningOutcome must be a non-empty array."
+                      f"ERROR: {file.name}: learningOutcome must be a non-empty array."
                   )
 
               for i, outcome in enumerate(outcomes, 1):
                   require_hindi(
                       outcome,
-                      f"{f.name}: learningOutcome {i}"
+                      f"{file.name}: learningOutcome {i}"
                   )
 
               for i, section in enumerate(sections, 1):
+
+                  if not isinstance(section, dict):
+                      raise SystemExit(
+                          f"ERROR: {file.name}: section {i} is invalid."
+                      )
+
                   if not isinstance(section.get("topic"), str):
                       raise SystemExit(
-                          f"ERROR: {f.name}: section {i} topic missing."
+                          f"ERROR: {file.name}: section {i} topic missing."
                       )
 
                   require_hindi(
                       section.get("heading"),
-                      f"{f.name}: section {i} heading"
+                      f"{file.name}: section {i} heading"
                   )
 
                   require_hindi(
                       section.get("content"),
-                      f"{f.name}: section {i} content"
+                      f"{file.name}: section {i} content"
                   )
 
                   for field in ("keyPoints", "neetTips"):
+
                       values = section.get(field)
 
                       if not isinstance(values, list) or not values:
                           raise SystemExit(
-                              f"ERROR: {f.name}: section {i} {field} missing."
+                              f"ERROR: {file.name}: section {i} {field} missing."
                           )
 
                       for j, value in enumerate(values, 1):
                           require_hindi(
                               value,
-                              f"{f.name}: section {i} {field} {j}"
+                              f"{file.name}: section {i} {field} {j}"
                           )
 
               mcqs = content.get("mcqs")
 
               if not isinstance(mcqs, list) or not mcqs:
                   raise SystemExit(
-                      f"ERROR: {f}: mcqs must be a non-empty array."
+                      f"ERROR: {file.name}: mcqs must be a non-empty array."
                   )
 
               for i, mcq in enumerate(mcqs, 1):
+
+                  if not isinstance(mcq, dict):
+                      raise SystemExit(
+                          f"ERROR: {file.name}: MCQ {i} is invalid."
+                      )
+
                   require_hindi(
                       mcq.get("question"),
-                      f"{f.name}: MCQ {i} question"
+                      f"{file.name}: MCQ {i} question"
                   )
 
                   require_hindi(
                       mcq.get("explanation"),
-                      f"{f.name}: MCQ {i} explanation"
+                      f"{file.name}: MCQ {i} explanation"
                   )
 
                   options = mcq.get("options")
 
                   if not isinstance(options, list) or len(options) != 4:
                       raise SystemExit(
-                          f"ERROR: {f.name}: MCQ {i} must have 4 options."
+                          f"ERROR: {file.name}: MCQ {i} must have 4 options."
                       )
 
                   if any(
@@ -269,7 +441,7 @@ jobs:
                       for option in options
                   ):
                       raise SystemExit(
-                          f"ERROR: {f.name}: MCQ {i} has an empty option."
+                          f"ERROR: {file.name}: MCQ {i} has an empty option."
                       )
 
                   answer = mcq.get("answer")
@@ -281,15 +453,13 @@ jobs:
                       or answer > 3
                   ):
                       raise SystemExit(
-                          f"ERROR: {f.name}: MCQ {i} answer index invalid."
+                          f"ERROR: {file.name}: MCQ {i} answer index invalid."
                       )
 
               expected += 1
 
-          latest = files[-1]
-
           print(f"Lesson files : {len(files)}")
-          print(f"Latest lesson: {latest.name}")
+          print(f"Latest lesson: {files[-1].name}")
           print("Sequence     : VALID")
           print("JSON         : VALID")
           print("Hindi        : VALID")
@@ -299,13 +469,11 @@ jobs:
       # ------------------------------------------------------
       # VERIFY GIT CHANGES
       # ------------------------------------------------------
+
       - name: Verify Git changes
+        if: steps.generate.outputs.quota_exhausted != 'true'
         run: |
           set -euo pipefail
-
-          echo "============================================================"
-          echo " VIDHWAAN NEET — GIT CHANGE VERIFICATION"
-          echo "============================================================"
 
           git status --short
 
@@ -314,17 +482,18 @@ jobs:
 
           if [ -z "$CHANGED" ]; then
             echo "No new lesson file was generated."
-            echo "Nothing to commit."
             exit 0
           fi
 
-          echo "Generated lesson change:"
+          echo "Generated lesson changes:"
           echo "$CHANGED"
 
       # ------------------------------------------------------
-      # COMMIT + PUSH
+      # COMMIT AND PUSH
       # ------------------------------------------------------
-      - name: Commit generated lesson
+
+      - name: Commit generated Hindi lesson
+        if: steps.generate.outputs.quota_exhausted != 'true'
         run: |
           set -euo pipefail
 
@@ -336,6 +505,7 @@ jobs:
           fi
 
           git config user.name "github-actions[bot]"
+
           git config user.email \
             "41898282+github-actions[bot]@users.noreply.github.com"
 

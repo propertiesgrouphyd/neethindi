@@ -5,12 +5,10 @@
  * Hindi / Devanagari validation
  * ------------------------------------------------------
  *
- * IMPORTANT:
- *
- * - Syllabus topics remain English.
- * - Lesson content must contain Hindi.
- * - MCQ questions and explanations must contain Hindi.
- * - Scientific formulas and symbols are permitted.
+ * Syllabus topics remain English.
+ * Lesson content must contain Hindi.
+ * MCQ questions and explanations must contain Hindi.
+ * Scientific formulas and symbols are permitted.
  * ------------------------------------------------------
  */
 
@@ -29,10 +27,13 @@ function containsHindi(value) {
 }
 
 
-function requireHindi(
-  value,
-  label
-) {
+/*
+ * ------------------------------------------------------
+ * REQUIRE HINDI CONTENT
+ * ------------------------------------------------------
+ */
+
+function requireHindi(value, label) {
   if (
     typeof value !== "string" ||
     !value.trim()
@@ -73,15 +74,26 @@ function validateHindiArray(
     );
   }
 
-  for (
-    const [index, value]
-    of values.entries()
-  ) {
+  for (const [index, value] of values.entries()) {
     requireHindi(
       value,
       `${label} item ${index + 1}`
     );
   }
+}
+
+
+/*
+ * ------------------------------------------------------
+ * NORMALIZE SYLLABUS TOPICS
+ * ------------------------------------------------------
+ */
+
+function normalizeTopic(value) {
+  return String(value)
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
 }
 
 
@@ -106,11 +118,8 @@ export function validateDayContent(
     );
   }
 
-
   /*
-   * ----------------------------------------------------
    * TITLE
-   * ----------------------------------------------------
    */
 
   requireHindi(
@@ -118,11 +127,8 @@ export function validateDayContent(
     "Lesson title"
   );
 
-
   /*
-   * ----------------------------------------------------
    * INTRODUCTION
-   * ----------------------------------------------------
    */
 
   requireHindi(
@@ -130,11 +136,8 @@ export function validateDayContent(
     "Lesson introduction"
   );
 
-
   /*
-   * ----------------------------------------------------
    * SECTIONS
-   * ----------------------------------------------------
    */
 
   if (
@@ -146,11 +149,8 @@ export function validateDayContent(
     );
   }
 
-
   /*
-   * ----------------------------------------------------
    * LEARNING OUTCOME
-   * ----------------------------------------------------
    */
 
   validateHindiArray(
@@ -159,29 +159,26 @@ export function validateDayContent(
     1
   );
 
-
   /*
-   * ----------------------------------------------------
-   * VALIDATE EVERY SECTION
-   * ----------------------------------------------------
+   * VALIDATE EACH SECTION
    */
 
-  for (
-    const [index, section]
-    of data.sections.entries()
-  ) {
-    const sectionNumber =
-      index + 1;
+  for (const [index, section] of data.sections.entries()) {
+    const sectionNumber = index + 1;
 
+    if (
+      !section ||
+      typeof section !== "object" ||
+      Array.isArray(section)
+    ) {
+      throw new Error(
+        `Section ${sectionNumber}: invalid section object.`
+      );
+    }
 
     /*
-     * topic:
-     *
-     * IMPORTANT:
-     * This field must remain English and match
-     * the syllabus topic exactly.
-     *
-     * Do NOT require Hindi in this field.
+     * Topic remains English and must match
+     * the syllabus topic.
      */
 
     if (
@@ -193,9 +190,8 @@ export function validateDayContent(
       );
     }
 
-
     /*
-     * heading
+     * HEADING
      */
 
     requireHindi(
@@ -203,9 +199,8 @@ export function validateDayContent(
       `Section ${sectionNumber} heading`
     );
 
-
     /*
-     * content
+     * CONTENT
      */
 
     requireHindi(
@@ -213,9 +208,8 @@ export function validateDayContent(
       `Section ${sectionNumber} content`
     );
 
-
     /*
-     * keyPoints
+     * KEY POINTS
      */
 
     validateHindiArray(
@@ -224,9 +218,8 @@ export function validateDayContent(
       1
     );
 
-
     /*
-     * neetTips
+     * NEET TIPS
      */
 
     validateHindiArray(
@@ -236,16 +229,8 @@ export function validateDayContent(
     );
   }
 
-
   /*
-   * ----------------------------------------------------
    * EXPECTED TOPIC CHECK
-   * ----------------------------------------------------
-   *
-   * Syllabus topic identifiers are English.
-   *
-   * Exact topic and order validation is performed
-   * separately by generate-day.js.
    */
 
   if (
@@ -253,32 +238,21 @@ export function validateDayContent(
     expectedTopics.length > 0
   ) {
     const generatedTopics =
-      data.sections.map(
-        section =>
-          String(section.topic)
-            .trim()
-            .replace(/\s+/g, " ")
-            .toLowerCase()
+      data.sections.map(section =>
+        normalizeTopic(section.topic)
       );
 
-
     for (const topic of expectedTopics) {
-      const name =
-        String(topic)
-          .trim()
-          .replace(/\s+/g, " ")
-            .toLowerCase();
+      const normalizedExpected =
+        normalizeTopic(topic);
 
-      if (
-        !generatedTopics.includes(name)
-      ) {
+      if (!generatedTopics.includes(normalizedExpected)) {
         throw new Error(
           `Syllabus topic has no matching section: ${topic}`
         );
       }
     }
   }
-
 
   return true;
 }
@@ -301,11 +275,8 @@ export function validateMcqs(
     );
   }
 
-
   /*
-   * ----------------------------------------------------
    * MCQ COUNT
-   * ----------------------------------------------------
    */
 
   if (
@@ -317,24 +288,25 @@ export function validateMcqs(
     );
   }
 
-
   /*
-   * ----------------------------------------------------
    * VALIDATE EACH MCQ
-   * ----------------------------------------------------
    */
 
-  for (
-    const [index, mcq]
-    of mcqs.entries()
-  ) {
-    const mcqNumber =
-      index + 1;
+  for (const [index, mcq] of mcqs.entries()) {
+    const mcqNumber = index + 1;
 
+    if (
+      !mcq ||
+      typeof mcq !== "object" ||
+      Array.isArray(mcq)
+    ) {
+      throw new Error(
+        `MCQ ${mcqNumber}: invalid MCQ object.`
+      );
+    }
 
     /*
      * QUESTION
-     *
      * Must contain Hindi Devanagari.
      */
 
@@ -343,11 +315,8 @@ export function validateMcqs(
       `MCQ ${mcqNumber} question`
     );
 
-
     /*
-     * ----------------------------------------------------
      * EXACTLY FOUR OPTIONS
-     * ----------------------------------------------------
      */
 
     if (
@@ -359,11 +328,8 @@ export function validateMcqs(
       );
     }
 
-
     /*
-     * ----------------------------------------------------
      * OPTION CONTENT
-     * ----------------------------------------------------
      */
 
     if (
@@ -378,21 +344,14 @@ export function validateMcqs(
       );
     }
 
-
     /*
-     * ----------------------------------------------------
      * OPTION UNIQUENESS
-     * ----------------------------------------------------
      */
 
     const normalizedOptions =
-      mcq.options.map(
-        option =>
-          option
-            .trim()
-            .toLowerCase()
+      mcq.options.map(option =>
+        option.trim().toLowerCase()
       );
-
 
     if (
       new Set(normalizedOptions).size !== 4
@@ -402,11 +361,8 @@ export function validateMcqs(
       );
     }
 
-
     /*
-     * ----------------------------------------------------
      * ANSWER INDEX
-     * ----------------------------------------------------
      *
      * 0 = option A
      * 1 = option B
@@ -424,13 +380,9 @@ export function validateMcqs(
       );
     }
 
-
     /*
-     * ----------------------------------------------------
      * EXPLANATION
-     *
      * Must contain Hindi Devanagari.
-     * ----------------------------------------------------
      */
 
     requireHindi(
@@ -438,7 +390,6 @@ export function validateMcqs(
       `MCQ ${mcqNumber} explanation`
     );
   }
-
 
   return true;
 }
